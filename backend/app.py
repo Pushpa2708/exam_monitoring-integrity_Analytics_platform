@@ -1,212 +1,89 @@
-import json
+import logging
 import os
-from datetime import datetime , timezone
-from presence_tracker import PresenceTracker, STATES
-from flask import Flask, request
 
-from database import get_connection
-from event_validation import normalize_event_type, validate_event
-from events import create_event
-from kafka_client import send_event
-from logging_config import logger
+from flask import Flask, jsonify, request, send_from_directory
+from werkzeug.exceptions import NotFound
 
-app = Flask(__name__)
-ABSENCE_THRESHOLD_S = float(os.getenv("ABSENCE_THRESHOLD_S", "5"))
-TRACKERS = {}
-USE_KAFKA = os.getenv("USE_KAFKA", "false").lower() == "true"
+import api_candidate
+import api_proctor
+from api_utils import error
+from auth import auth, check_login, make_token
+from config import Config
+from database import db
+from logging_config import setup_logging
 
-INSERT_SQL = """INSERT INTO events
-    (event_id, session_id, event_type, event_timestamp, details)
-    VALUES (%s, %s, %s, %s, %s)"""
+from seed import seed_core, seed_samples
+
+log = logging.getLogger("examguard")
 
 
-def store_event(event):
-    """Save one event in MySQL."""
-    connection = get_connection()
-    cursor = connection.cursor()
-    try:
-        cursor.execute(INSERT_SQL, (
-            event["event_id"],
-            event["session_id"],
-            event["event_type"],
-            datetime.fromisoformat(event["timestamp"]).replace(tzinfo=None),
-            json.dumps(event["details"]),
-        ))
-        connection.commit()
-    finally:
-        cursor.close()
-        connection.close()
+def create_app(config=Config):
+    app = Flask(__name__)
+    app.config.from_object(config)
+    setup_logging(app.config["LOG_LEVEL"], app.config["LOG_TO_FILE"])
+    db.init_app(app)
+    with app.app_context():
+        import models  # noqa: F401  (registers the tables)
+        db.create_all()
+        seed_core()
+        if app.config["SEED_DEMO_DATA"]:
+            seed_samples()
 
+    app.register_blueprint(api_candidate.bp)
+    app.register_blueprint(api_proctor.bp)
 
-def process_event(session_id, event_type, details):
-    """Validate, save, and (if turned on) send to Kafka."""
-    if event_type:
-        event_type = normalize_event_type(event_type)
+    @app.get("/api/health")
+    def health():
+        return {"status": "ok", "message": "ExamGuard backend is running"}, 200
 
-    valid, message = validate_event(session_id, event_type, details)
-    if not valid:
-        logger.warning("Event rejected: %s", message)
-        return {"error": message}, 400
+    @app.post("/api/login")
+    def login():
+        data = request.get_json(silent=True) or {}
+        user = check_login(data.get("username"), data.get("password"))
+        if user is None:
+            log.warning("Failed login for %r", str(data.get("username"))[:40])
+            return error("Wrong username or password", 401)
+        return {"token": make_token(user),
+                "user": {"id": user.id, "name": user.name, "role": user.role}}, 200
 
-    event = create_event(session_id, event_type, details)
-    store_event(event)
-    logger.info("Event saved: %s", event["event_id"])
+    @app.get("/api/me")
+    @auth()
+    def me():
+        from flask import g
+        return {"id": g.user.id, "name": g.user.name, "role": g.user.role}, 200
 
-    if USE_KAFKA:
-        if send_event(event):
-            logger.info("Event sent to Kafka: %s", event["event_id"])
-        else:
-            logger.warning("Kafka send failed: %s", event["event_id"])
+    @app.get("/", defaults={"name": ""})
+    @app.get("/<path:name>")
+    def frontend(name):
+        """Serve the built React app (frontend/dist). During development use `npm run dev` instead."""
+        if name.startswith("api/"):
+            return error("Not found", 404)
+        folder = app.config["FRONTEND_DIR"]
+        try:
+            if name:
+                return send_from_directory(folder, name)
+        except NotFound:
+            pass
+        if os.path.exists(os.path.join(folder, "index.html")):
+            return send_from_directory(folder, "index.html")
+        return {"message": "ExamGuard API is running. Build the web app with: cd frontend && npm install && npm run build "
+                           "(or run `npm run dev` and open http://localhost:5173)."}, 200
 
-    return {"message": "Event saved successfully", "event": event}, 201
+    @app.errorhandler(404)
+    def not_found(_):
+        return error("Not found", 404)
 
+    @app.errorhandler(405)
+    def method_not_allowed(_):
+        return error("Method not allowed", 405)
 
-@app.route("/api/health", methods=["GET"])
-def health():
-    logger.info("Health check successful")
-    return {"status": "ok", "message": "ExamGuard backend is running"}, 200
+    @app.errorhandler(500)
+    def server_error(e):
+        log.exception("Unhandled error: %s", e)
+        return error("Server error", 500)
 
+    return app
 
-@app.route("/api/test-event")
-def test_event():
-    event = create_event(
-        session_id="SESSION-101",
-        event_type="TAB_SWITCH",
-        details={"message": "Candidate switched browser tab"},
-    )
-    logger.info("Event created: %s", event["event_id"])
-    return event, 200
-
-
-@app.route("/api/test-logs")
-def test_logs():
-    logger.debug("Debug message")
-    logger.info("Application running normally")
-    logger.warning("Unusual examination activity detected")
-    logger.error("Example error message")
-    return {"message": "Check terminal and logs/examguard.log"}, 200
-
-
-@app.route("/api/save-event")
-def save_test_event():
-    return process_event(
-        "SESSION-101", "TAB_SWITCH",
-        {"message": "Candidate switched browser tab"},
-    )
-
-
-@app.route("/api/events", methods=["POST"])
-def add_event():
-    data = request.get_json(silent=True) or {}
-    return process_event(
-        data.get("session_id"), data.get("event_type"), data.get("details", {})
-    )
-
-
-@app.route("/api/events", methods=["GET"])
-def get_events():
-    session_id = request.args.get("session_id")
-    query = ("SELECT event_id, session_id, event_type, event_timestamp, details "
-             "FROM events")
-    params = ()
-    if session_id:
-        query += " WHERE session_id = %s"
-        params = (session_id,)
-    query += " ORDER BY event_timestamp ASC"
-
-    connection = get_connection()
-    cursor = connection.cursor(dictionary=True)
-    try:
-        cursor.execute(query, params)
-        events = cursor.fetchall()
-    finally:
-        cursor.close()
-        connection.close()
-
-    for e in events:
-        if e["event_timestamp"]:
-            e["event_timestamp"] = e["event_timestamp"].isoformat()
-        if isinstance(e["details"], str):
-            e["details"] = json.loads(e["details"])
-
-    return {"events": events}, 200
-
-
-def parse_ts(value):
-    """Text -> naive UTC datetime. Text without a timezone is treated as UTC."""
-    if not value:
-        return datetime.now(timezone.utc).replace(tzinfo=None)
-    dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-    return dt.astimezone(timezone.utc).replace(tzinfo=None) if dt.tzinfo else dt
-
-
-def save_tracker_event(ev):
-    store_event({
-        "event_id": ev["event_id"],
-        "session_id": ev["session_id"],
-        "event_type": ev["event_type"],
-        "timestamp": ev["start_time"].isoformat(),
-        "details": {
-            "start_time": ev["start_time"].isoformat(),
-            "end_time": ev["end_time"].isoformat(),
-            "duration_seconds": ev["duration_seconds"],
-            "confidence": ev["confidence"],
-            "status": ev["status"],
-            "reason": ev["reason"],
-        },
-    })
-    logger.info("Event %s %s %.1fs %s", ev["event_id"], ev["event_type"],
-                ev["duration_seconds"], ev["status"])
-
-
-@app.route("/api/monitoring/samples", methods=["POST"])
-def add_sample():
-    data = request.get_json(silent=True) or {}
-    session_id = data.get("session_id")
-    state = str(data.get("state", "")).upper()
-    if not session_id or state not in STATES:
-        return {"error": "session_id and a valid state are required"}, 400
-    try:
-        ts = parse_ts(data.get("timestamp"))
-    except ValueError:
-        return {"error": "Invalid timestamp"}, 400
-
-    tracker = TRACKERS.setdefault(session_id, PresenceTracker(session_id, ABSENCE_THRESHOLD_S))
-    events = tracker.add_sample(state, ts, data.get("confidence"), data.get("reason"))
-    for ev in events:
-        save_tracker_event(ev)
-    return {"events_created": len(events), "current_state": tracker.state}, 200
-
-@app.route("/api/monitoring/stop", methods=["POST"])
-def stop_monitoring():
-    data = request.get_json(silent=True) or {}
-    session_id = data.get("session_id")
-
-    if not session_id:
-        return {"error": "session_id is required"}, 400
-
-    try:
-        end_time = parse_ts(data.get("timestamp"))
-    except ValueError:
-        return {"error": "Invalid timestamp"}, 400
-
-    tracker = TRACKERS.pop(session_id, None)
-    events = tracker.finish(end_time) if tracker else []
-
-    for ev in events:
-        save_tracker_event(ev)
-
-    result, status_code = process_event(
-        session_id, "MONITORING_STOPPED", {}
-    )
-
-    if status_code >= 400:
-        return result, status_code
-
-    return {
-        "message": "Monitoring stopped",
-        "events_closed": len(events)
-    }, 200
 
 if __name__ == "__main__":
-    app.run(debug=True)
+    create_app().run(debug=True, port=5000)

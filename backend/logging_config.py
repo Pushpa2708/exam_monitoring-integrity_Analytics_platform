@@ -1,23 +1,27 @@
 import logging
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-# Create a folder for application logs
-LOG_DIR = Path(__file__).parent / "logs"
-LOG_DIR.mkdir(exist_ok=True)
+LOG_DIR = Path(__file__).resolve().parent / "logs"
+FORMAT = "%(asctime)s | %(levelname)s | %(name)s | %(message)s"
 
-# Store logs in a file
-LOG_FILE = LOG_DIR / "examguard.log"
-
-# Configure the logging system
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
-    handlers=[
-        logging.FileHandler(LOG_FILE, encoding="utf-8"),
-        logging.StreamHandler()
-    ],
-    force=True
-)
-
-# Create a logger for ExamGuard
 logger = logging.getLogger("examguard")
+
+
+def setup_logging(level="INFO", to_file=True):
+    """Configure the 'examguard' logger once (safe to call many times)."""
+    logger.setLevel(getattr(logging, str(level).upper(), logging.INFO))
+    if logger.handlers:
+        return logger
+    formatter = logging.Formatter(FORMAT)
+    console = logging.StreamHandler()
+    console.setFormatter(formatter)
+    logger.addHandler(console)
+    if to_file:
+        LOG_DIR.mkdir(exist_ok=True)
+        file_handler = RotatingFileHandler(
+            LOG_DIR / "examguard.log", maxBytes=1_000_000, backupCount=3, encoding="utf-8")
+        file_handler.setFormatter(formatter)
+        logger.addHandler(file_handler)
+    logger.propagate = False
+    return logger

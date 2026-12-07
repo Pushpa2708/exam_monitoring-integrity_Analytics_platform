@@ -1,122 +1,54 @@
-import { useState } from 'react'
-import heroImg from './assets/hero.png'
-import reactLogo from './assets/react.svg'
-import viteLogo from './assets/vite.svg'
-import './App.css'
+import { useEffect, useState } from 'react'
+import { auth } from './api'
+import { Analytics, Exams, Results, Session, Students } from './proctor'
+import { Check, Enroll, Home, Login, Result, Rules } from './candidate'
+import Exam from './Exam'
+import { flow, stopMedia } from './media'
+import { Toaster } from './ui'
 
-function App() {
-  const [count, setCount] = useState(0)
+const STUDENT = { home: Home, rules: Rules, check: Check, enroll: Enroll, exam: Exam, result: Result }
+const PROCTOR = { results: Results, session: Session, students: Students, exams: Exams, analytics: Analytics }
+const parse = () => { const [page, arg] = (location.hash.slice(1) || 'login').split(/-(.*)/); return { page, arg } }
 
+export default function App() {
+  const [route, setRoute] = useState(parse)
+  const [user, setUser] = useState(auth.user)
+
+  useEffect(() => {
+    const onHash = () => setRoute(parse())
+    const onLogout = () => { setUser(null); location.hash = 'login' }
+    window.addEventListener('hashchange', onHash)
+    window.addEventListener('eg-logout', onLogout)
+    return () => { window.removeEventListener('hashchange', onHash); window.removeEventListener('eg-logout', onLogout) }
+  }, [])
+
+  const signIn = (u) => { setUser(u); location.hash = u.role === 'student' ? 'home' : 'results' }
+  const signOut = (e) => {
+    e.preventDefault()
+    if (flow.examSid) return                        // the exam must be finished first
+    auth.clear(); stopMedia(); setUser(null); location.hash = 'login'
+  }
+
+  let { page, arg } = route
+  let Page = Login
+  if (user) {
+    const table = user.role === 'student' ? STUDENT : PROCTOR
+    if (!table[page]) page = user.role === 'student' ? 'home' : 'results'
+    if (flow.examSid && user.role === 'student') { page = 'exam'; arg = flow.examSid }   // cannot leave an exam in progress
+    Page = table[page]
+  }
+  const links = !user ? [] : user.role === 'student' ? [['home', 'Home']] :
+    [['results', 'Exam results'], ['students', 'Students'], ['exams', 'Exams'], ['analytics', 'Analytics']]
   return (
     <>
-      <section id="center">
-        <div className="hero">
-          <img src={heroImg} className="base" width="170" height="179" alt="" />
-          <img src={reactLogo} className="framework" alt="React logo" />
-          <img src={viteLogo} className="vite" alt="Vite logo" />
-        </div>
-        <div>
-          <h1>Get started</h1>
-          <p>
-            Edit <code>src/App.jsx</code> and save to test <code>HMR</code>
-          </p>
-        </div>
-        <button
-          type="button"
-          className="counter"
-          onClick={() => setCount((count) => count + 1)}
-        >
-          Count is {count}
-        </button>
-      </section>
-
-      <div className="ticks"></div>
-
-      <section id="next-steps">
-        <div id="docs">
-          <svg className="icon" role="presentation" aria-hidden="true">
-            <use href="/icons.svg#documentation-icon"></use>
-          </svg>
-          <h2>Documentation</h2>
-          <p>Your questions, answered</p>
-          <ul>
-            <li>
-              <a href="https://vite.dev/" target="_blank">
-                <img className="logo" src={viteLogo} alt="" />
-                Explore Vite
-              </a>
-            </li>
-            <li>
-              <a href="https://react.dev/" target="_blank">
-                <img className="button-icon" src={reactLogo} alt="" />
-                Learn more
-              </a>
-            </li>
-          </ul>
-        </div>
-        <div id="social">
-          <svg className="icon" role="presentation" aria-hidden="true">
-            <use href="/icons.svg#social-icon"></use>
-          </svg>
-          <h2>Connect with us</h2>
-          <p>Join the Vite community</p>
-          <ul>
-            <li>
-              <a href="https://github.com/vitejs/vite" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#github-icon"></use>
-                </svg>
-                GitHub
-              </a>
-            </li>
-            <li>
-              <a href="https://chat.vite.dev/" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#discord-icon"></use>
-                </svg>
-                Discord
-              </a>
-            </li>
-            <li>
-              <a href="https://x.com/vite_js" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#x-icon"></use>
-                </svg>
-                X.com
-              </a>
-            </li>
-            <li>
-              <a href="https://bsky.app/profile/vite.dev" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#bluesky-icon"></use>
-                </svg>
-                Bluesky
-              </a>
-            </li>
-          </ul>
-        </div>
-      </section>
-
-      <div className="ticks"></div>
-      <section id="spacer"></section>
+      <nav>
+        <b>🛡️ ExamGuard</b>
+        {links.map(([k, t]) => <a key={k} href={`#${k}`} className={k === page || (k === 'results' && page === 'session') ? 'on' : ''}>{t}</a>)}
+        <span className="sp" />
+        {user && <><span className="sm mu">{user.name} · {user.role}</span><a href="#login" id="out" onClick={signOut}>Sign out</a></>}
+      </nav>
+      <main><Page key={page + (arg || '')} arg={arg} user={user} onLogin={signIn} /></main>
+      <Toaster />
     </>
   )
 }
-
-export default App

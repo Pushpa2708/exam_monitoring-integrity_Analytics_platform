@@ -3,8 +3,6 @@ import logging
 import os
 
 from dotenv import load_dotenv
-from kafka import KafkaProducer
-from kafka.errors import KafkaError
 
 load_dotenv()
 log = logging.getLogger("examguard")
@@ -16,7 +14,8 @@ _producer = None
 
 def _get_producer():
     global _producer
-    if _producer is None:               # created only when first needed
+    if _producer is None:   # created only when first needed, so a missing Kafka cannot crash the app
+        from kafka import KafkaProducer
         _producer = KafkaProducer(
             bootstrap_servers=BOOTSTRAP,
             key_serializer=lambda k: str(k).encode("utf-8"),
@@ -26,10 +25,10 @@ def _get_producer():
 
 
 def send_event(event):
-    """Return True if Kafka accepted the event, otherwise False."""
+    """Send one event dict. Returns True if Kafka accepted it, else False."""
     try:
         _get_producer().send(TOPIC, key=event["session_id"], value=event).get(timeout=10)
         return True
-    except KafkaError as error:
+    except Exception as error:      # ImportError, NoBrokersAvailable, timeouts, ...
         log.error("Kafka send failed for %s: %s", event.get("event_id"), error)
         return False
