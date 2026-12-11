@@ -173,7 +173,6 @@ pip install -r requirements.txt
 Ensure `backend/.env` contains the correct values for your local setup.
 
 Example:
->>>>>>> 032a59c (Update ExamGuard backend)
 
 ```text
 DB_HOST=localhost
